@@ -1,0 +1,26 @@
+﻿
+=== EXCEL TESTS ===
+  PASS XLSX simple headers: 2 item(s) extracted
+  PASS XLSX banner rows (header at row 5): 2 item(s) extracted
+  PASS XLSX multi-sheet (RFQ preferred): 2 item(s) extracted
+  FAIL CSV semicolon delimiter: MPN 'IR2110' not found in items
+    item: mpn= cpn=CPN-BTL431TI120000.15 qty=
+  PASS CSV latin-1 encoding: 1 item(s) extracted
+
+=== WORD TESTS ===
+  PASS DOCX clean table: 2 item(s) extracted
+  PASS DOCX table with Sr No column: 2 item(s) extracted
+  PASS DOCX paragraph fallback: 1 items (text extraction best-effort)
+  PASS DOCX corrupt file: returned 1 items (no crash, fallback OK)
+
+=== PDF TESTS ===
+  PASS PDF text extraction: 1 items (columnar best-effort)
+  PASS PDF corrupt: returned 0 items (no crash)
+  PASS pdfminer.six available: True
+
+=== DEDUPLICATION TEST ===
+  PASS Deduplication: 3 -> 2 items
+
+========================================
+Results: 12/13 passed
+1 test(s) failed.
