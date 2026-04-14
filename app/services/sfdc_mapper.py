@@ -16,9 +16,7 @@ except Exception:
     ZoneInfo = None
 
 from app.models import Quote
-
-LOG_PATH = os.getenv("LOG_PATH", os.path.join("logs", "debug.log"))
-INTERNAL_DOMAIN = "millenniumsemi.com"
+from config import LOG_PATH, INTERNAL_DOMAIN
 
 def _norm_email(e: Any) -> str:
     return (str(e or "").strip().lower())
@@ -100,7 +98,7 @@ def _log(hypothesis_id: str, location: str, message: str, data: dict = None):
             )
     except Exception as e:
         import sys
-        print(f"DEBUG LOG ERROR: {e}", file=sys.stderr)
+        print(f"LOG WRITE ERROR: {e}", file=sys.stderr)  # fallback — logging infra not yet ready
 # #endregion
 
 
@@ -493,6 +491,19 @@ def _rfq_status_text(q: Quote) -> str:
     # ✅ absolute safety fallback
     return "Pending"
 
+def _sanitize_stage(v: Any) -> Optional[str]:
+    if v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    mapping = {
+        "bid": "Bidding",
+        "buy": "Buying",
+    }
+    return mapping.get(s.lower(), s)
+
+
 def _sanitize_segment(v: Any) -> Optional[str]:
     if v is None:
         return None
@@ -571,7 +582,7 @@ def lead_payload_from_quote(q: Quote) -> Dict[str, Any]:
         _f(ns, "Project_Name__c"): getattr(q, "project_name", None),
         _f(ns, "End_Customer_Name__c"): getattr(q, "end_customer_name", None),
         _f(ns, "Annual_Quantity__c"): _safe_number(getattr(q, "annual_quantity", None)),
-        _f(ns, "Stage__c"): getattr(q, "stage_of_project", None),
+        _f(ns, "Stage__c"): _sanitize_stage(getattr(q, "stage_of_project", None)),
         #_f(ns, "Application__c"): getattr(q, "application", None),
         _f(ns, "SOP_Date__c"): _safe_date(getattr(q, "sop_date", None)),
         _f(ns, "Segment__c"): _sanitize_segment(getattr(q, "segment", None)),
@@ -614,10 +625,26 @@ def line_payloads_from_quote(q: Quote, lead_id: str, lead_lookup_field_api: str)
     source_file_field = _f(ns, "Source_File_Name__c")  # optional field in SFDC (if exists)
     attachment_field = _f(ns, "Attachment__c")          # existing field you already used
 
-    for it in (q.items or []):
+    annual_qty = _safe_number(getattr(q, "annual_quantity", None))
+
+    sorted_items = sorted(q.items or [], key=lambda it: getattr(it, "line_no", 0) or 0)
+
+    for it in sorted_items:
         line_no = getattr(it, "line_no", None)
 
         source_file_name = _best_source_filename(it)
+
+        raw_qps = _num_or_none(getattr(it, "qps", None))
+        bom_qty = _num_or_none(getattr(it, "qty_required", None))
+
+        if raw_qps:
+            # QPS present: Qty_Required = QPS * Annual Qty
+            effective_qps = raw_qps
+            computed_qty = (effective_qps * annual_qty) if annual_qty is not None else None
+        else:
+            # QPS absent: use Qty from BOM line directly (no multiplication)
+            effective_qps = 1.0
+            computed_qty = bom_qty if bom_qty is not None else annual_qty
 
         row = {
             lead_lookup_field_api: lead_id,
@@ -632,8 +659,8 @@ def line_payloads_from_quote(q: Quote, lead_id: str, lead_lookup_field_api: str)
             _f(ns, "MS_Suggested_Part__c"): getattr(it, "ms_suggested_part", None),
             _f(ns, "MS_Suggested_Make__c"): getattr(it, "ms_suggested_make", None),
 
-            qty_field: _num_or_none(getattr(it, "qty_required", None)),
-            qps_field: _num_or_none(getattr(it, "qps", None)),
+            qty_field: computed_qty,
+            qps_field: effective_qps,
 
             _f(ns, "Target_Price__c"): _num_or_none(getattr(it, "target_price", None)),
 

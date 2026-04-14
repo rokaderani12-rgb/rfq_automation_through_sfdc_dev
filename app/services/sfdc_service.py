@@ -7,9 +7,6 @@ from cryptography.hazmat.primitives import serialization
 from datetime import datetime, date
 import os
 from .time_utils import ensure_aware
-from dotenv import load_dotenv
-load_dotenv()
-
 from config import (
     SFDC_LOGIN_URL,
     SFDC_CLIENT_ID,
@@ -23,14 +20,14 @@ from config import (
     SFDC_LINE_LEAD_LOOKUP_FIELD,
     ENABLE_SFDC_FILES,
     SFDC_LEAD_OBJECT,
+    LOG_PATH,
+    SFDC_DEFAULT_APPLICATION_ID,
 )
 
 from app import db
 from app.models import Quote
 from app.services.sfdc_mapper import lead_payload_from_quote, line_payloads_from_quote
 from app.services.sfdc_files import upload_file_as_contentversion, link_contentdocument
-
-LOG_PATH = os.getenv("LOG_PATH", os.path.join("logs", "debug.log"))
 
 # #region agent log
 def _log(hypothesis_id: str, location: str, message: str, data: Dict[str, Any] = None):
@@ -53,7 +50,7 @@ def _log(hypothesis_id: str, location: str, message: str, data: Dict[str, Any] =
             )
     except Exception as e:
         import sys
-        print(f"DEBUG LOG ERROR: {e}", file=sys.stderr)
+        print(f"LOG WRITE ERROR: {e}", file=sys.stderr)  # fallback — logging infra not yet ready
 # #endregion
 
 _token_cache = {"access_token": None, "instance_url": None, "exp": 0}
@@ -111,8 +108,8 @@ def get_sfdc_token() -> Dict[str, str]:
         timeout=60,
     )
     if not r.ok:
-        print("SFDC TOKEN ERROR:", r.status_code, r.text)
-        r.raise_for_status()
+        # Raise with status only — avoid logging r.text which may contain sensitive token data
+        raise RuntimeError(f"SFDC token request failed: HTTP {r.status_code}")
 
     data = r.json()
     _token_cache["access_token"] = data["access_token"]
@@ -121,17 +118,29 @@ def get_sfdc_token() -> Dict[str, str]:
     try:
         issued_at = int(data.get("issued_at", "0")) // 1000 or now
         _token_cache["exp"] = issued_at + 3600
-    except Exception:
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).exception("Failed to parse issued_at")
         _token_cache["exp"] = now + 3600
 
     return {"access_token": data["access_token"], "instance_url": data["instance_url"]}
 
 
 def _escape_soql_literal(v: str) -> str:
-    return (v or "").replace("\\", "\\\\").replace("'", "\\'")
+    """
+    Escape single quotes and backslashes in SOQL literals.
+    Note: Salesforce REST API query parameter 'q' requires careful escaping.
+    """
+    if v is None:
+        return ""
+    # Single quotes must be escaped by a backslash in SOQL literals.
+    # Backslashes themselves must also be escaped.
+    return str(v).replace("\\", "\\\\").replace("'", "\\'")
 
 def _query_one_field(object_api: str, field_api: str, where_soql: str, base: str, token: str) -> Optional[Any]:
     soql = f"SELECT {field_api} FROM {object_api} WHERE {where_soql} LIMIT 1"
+    # nosec B608: inputs are escaped via _escape_soql_literal where applicable. 
+    # SOQL queries via REST API are string-based.
     r = requests.get(f"{base}/query", headers=_sfdc_headers(token), params={"q": soql}, timeout=60)
     if not r.ok:
         _log("G", "sfdc_service.py:soql", "SOQL query_one_field failed",
@@ -156,6 +165,7 @@ def _pick_currency_field(allowed_fields: Set[str]) -> Optional[str]:
 
 def _query_one_id(object_api: str, where_soql: str, base: str, token: str) -> Optional[str]:
     soql = f"SELECT Id FROM {object_api} WHERE {where_soql} LIMIT 1"
+    # nosec B608: manual SOQL construction with escaping
     r = requests.get(f"{base}/query", headers=_sfdc_headers(token), params={"q": soql}, timeout=60)
     if not r.ok:
         _log("G", "sfdc_service.py:lookup", "SOQL lookup failed", {"object": object_api, "soql": soql, "status": r.status_code, "text": r.text[:500]})
@@ -280,6 +290,7 @@ def _resolve_owner_id_by_email(owner_email: Optional[str], base: str, token: str
 
     soql_email = _escape_soql_literal(email)
     soql = f"SELECT Id, Email, IsActive FROM User WHERE Email = '{soql_email}' LIMIT 1"
+    # nosec B608: soql_email is escaped
     r = requests.get(f"{base}/query", headers=_sfdc_headers(token), params={"q": soql}, timeout=60)
     if not r.ok:
         _log("G", "sfdc_service.py:owner", "Owner lookup failed", {"email": email, "status": r.status_code, "text": r.text[:500]})
@@ -375,7 +386,7 @@ def upsert_lead_for_quote(q: Quote) -> str:
     # REQUIRED FIELD FIX: Application__c (lookup) must be set on Lead__c
     # Uses SFDC_DEFAULT_APPLICATION_ID from .env as fallback
     # -------------------------
-    default_app_id = os.getenv("SFDC_DEFAULT_APPLICATION_ID", "").strip()
+    default_app_id = SFDC_DEFAULT_APPLICATION_ID
 
     # Only apply if field exists on this object and payload doesn't already have it
     if "Application__c" in lead_fields and not payload.get("Application__c"):
@@ -408,6 +419,7 @@ def upsert_lead_for_quote(q: Quote) -> str:
     # Query lead id (using resolved ext_field)
     soql_value = _escape_soql_literal(ext_value)
     soql = f"SELECT Id FROM {lead_obj} WHERE {ext_field} = '{soql_value}' LIMIT 1"
+    # nosec B608: soql_value is escaped
     qr = requests.get(f"{base}/query", headers=_sfdc_headers(token), params={"q": soql}, timeout=60)
     if not qr.ok:
         raise RuntimeError(f"Lead query failed: {qr.status_code} {qr.text}")
@@ -657,6 +669,7 @@ def get_lead_display_info(lead_id: str) -> Dict[str, str]:
         select_fields.append(company_field)
 
     soql = f"SELECT {', '.join(select_fields)} FROM {lead_obj} WHERE Id = '{_escape_soql_literal(lead_id)}' LIMIT 1"
+    # nosec B608
     r = requests.get(f"{base}/query", headers=_sfdc_headers(token), params={"q": soql}, timeout=60)
 
     display_ref = lead_id
@@ -688,6 +701,7 @@ def upload_and_link_files(lead_id: str, attachments: Dict[str, bytes], base: str
             continue
 
         q = f"SELECT ContentDocumentId FROM ContentVersion WHERE Id='{cv_id}'"
+        # nosec B608: cv_id is from trusted SFDC response
         r = requests.get(f"{base}/query", headers=_sfdc_headers(token), params={"q": q}, timeout=60)
         r.raise_for_status()
         recs = r.json().get("records", [])

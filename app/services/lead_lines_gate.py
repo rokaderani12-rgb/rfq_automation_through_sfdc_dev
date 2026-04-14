@@ -10,21 +10,45 @@ from config import RFQ_MAILBOX
 GRAPH_ROOT = "https://graph.microsoft.com/v1.0"
 DEDUPE_CATEGORY = "RFQ_LINES_NOTIFIED"
 
-REQUIRED_LINE_FIELDS = ["mpn", "customer_make", "qty_required"]
-
 def _is_blank(v: Any) -> bool:
     s = str(v or "").strip().lower()
     return s in ("", "nan", "none", "null", "-", "—", "–")
 
 def _missing_fields_for_line(line) -> List[str]:
+    """
+    Valid cases:
+      Case 1: MPN + Make + Qty all present
+      Case 2: Description + Qty present
+    """
+    mpn  = getattr(line, "mpn", None)
+    make = getattr(line, "customer_make", None)
+    desc = getattr(line, "customer_description", None)
+    qty  = getattr(line, "qty_required", None)
+
+    has_mpn  = not _is_blank(mpn)
+    has_make = not _is_blank(make)
+    has_desc = not _is_blank(desc)
+    has_qty  = not _is_blank(qty)
+
+    # Case 1: MPN + Make + Qty
+    if has_mpn and has_make and has_qty:
+        return []
+
+    # Case 2: Description + Qty
+    if has_desc and has_qty:
+        return []
+
+    # Neither case satisfied — report what is missing
     missing = []
-    # QuoteItem fields exist exactly with these names in models.py
-    if _is_blank(getattr(line, "mpn", None)):
-        missing.append("MPN")
-    if _is_blank(getattr(line, "customer_make", None)):
-        missing.append("Make")
-    if _is_blank(getattr(line, "qty_required", None)):
+    if not has_qty:
         missing.append("Qty Required")
+    if not has_mpn and not has_make and not has_desc:
+        missing.append("MPN + Make (or Description)")
+    elif not has_desc and not (has_mpn and has_make):
+        if not has_mpn:
+            missing.append("MPN")
+        if not has_make:
+            missing.append("Make")
     return missing
 
 def _collect_missing_lines(q: Quote) -> List[Tuple[int, List[str], str]]:
@@ -100,7 +124,7 @@ def _missing_lines_html(missing_lines: List[Tuple[int, List[str], str]]) -> str:
     </table>
 
     <p style="margin-top:12px;">
-      Please reply on the same email thread with the missing details (MPN / Make / Qty Required),
+      Please reply on the same email thread with the missing details. A valid line requires either (MPN + Make + Qty) or (Description + Qty).
       and we will automatically create the Lead once complete.
     </p>
 

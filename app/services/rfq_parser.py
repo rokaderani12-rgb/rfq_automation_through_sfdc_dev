@@ -17,21 +17,25 @@ logger = logging.getLogger(__name__)
 try:
     import pandas as pd  # type: ignore
 except Exception:
+    logger.warning("Optional dependency 'pandas' not found. Some parsing features will be disabled.")
     pd = None  # type: ignore
 
 try:
     from bs4 import BeautifulSoup  # type: ignore
 except Exception:
+    logger.warning("Optional dependency 'beautifulsoup4' not found. HTML parsing will be limited.")
     BeautifulSoup = None  # type: ignore
 
 try:
     from pypdf import PdfReader  # type: ignore
 except Exception:
+    logger.warning("Optional dependency 'pypdf' not found. PDF parsing will be limited.")
     PdfReader = None  # type: ignore
 
 try:
     from docx import Document  # type: ignore
 except Exception:
+    logger.warning("Optional dependency 'python-docx' not found. Word document parsing will be disabled.")
     Document = None  # type: ignore
 
 try:
@@ -43,7 +47,7 @@ except Exception:
     _PDFMINER_AVAILABLE = False
 
 
-INTERNAL_DOMAIN = "millenniumsemi.com"
+from config import INTERNAL_DOMAIN
 FREE_EMAIL_DOMAINS = {
     "gmail.com",
     "outlook.com",
@@ -263,21 +267,19 @@ def _items_from_email_body_html_tables(body_html: str, source_file_name: str = "
     all_dfs = []
     try:
         dfs1 = pd.read_html(StringIO(body_html))
-        # TEMP DEBUG
-        print("DEBUG: read_html normal tables:", len(dfs1))
+        logger.debug("read_html normal tables: %d", len(dfs1))
         all_dfs.extend(dfs1)
     except Exception as e:
-        print("DEBUG: read_html normal failed:", repr(e))
+        logger.debug("read_html normal failed: %r", e)
 
     try:
         dfs2 = pd.read_html(StringIO(body_html), header=None)
-        # TEMP DEBUG
-        print("DEBUG: read_html header=None tables:", len(dfs2))
+        logger.debug("read_html header=None tables: %d", len(dfs2))
         all_dfs.extend(dfs2)
     except Exception as e:
-        print("DEBUG: read_html header=None failed:", repr(e))
+        logger.debug("read_html header=None failed: %r", e)
 
-    print("DEBUG: total dfs from body_html:", len(all_dfs))
+    logger.debug("total dfs from body_html: %d", len(all_dfs))
 
 
     if not all_dfs:
@@ -2363,10 +2365,10 @@ def parse_rfq(message: Dict[str, Any], attachments: Any = None) -> Tuple[Dict[st
     if body_html and "<table" in body_html.lower():
         return header, []
     
-    #print("DEBUG: items_from_html =", len(items_from_html or []))
-    #print("DEBUG: items_from_attachments =", len(items_from_attachments or []))
+    logger.debug("items_from_html=%d items_from_attachments=%d",
+                 len(items_from_html or []), len(items_from_attachments or []))
     if items_from_html:
-        print("DEBUG HTML first row:", items_from_html[0])
+        logger.debug("HTML first row: %s", items_from_html[0])
 
     # fallback only when there is no table at all
     return header, parse_line_items_from_body(body_text_full, source_file_name="")

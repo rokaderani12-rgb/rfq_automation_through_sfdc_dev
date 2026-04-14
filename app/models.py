@@ -120,4 +120,4 @@ class QuoteItem(db.Model):
 
     created_at = db.Column(db.DateTime(timezone=True), default=ist_now)
 
-    quote = db.relationship("Quote", backref=db.backref("items", cascade="all, delete-orphan", lazy=True))
+    quote = db.relationship("Quote", backref=db.backref("items", cascade="all, delete-orphan", lazy=True, order_by="QuoteItem.line_no"))

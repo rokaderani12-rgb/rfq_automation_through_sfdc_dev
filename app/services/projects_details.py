@@ -11,10 +11,13 @@
 # robust HTML-table parsing to reliably fetch Annual Usage (EAU) and other fields
 # from Outlook table replies (instead of relying only on flattened text).
 
+import logging
 import os
 import re
 import requests
 from typing import Dict, Any, List, Tuple, Optional
+
+logger = logging.getLogger(__name__)
 
 GRAPH_API_URL = "https://graph.microsoft.com/v1.0"
 
@@ -250,6 +253,11 @@ def _set_dedupe_marker(base: str, message_id: str, access_token: str) -> None:
         pass
 
 
+def _escape_odata_string(v: str) -> str:
+    """Escape single quotes in OData string literals (double them per OData spec)."""
+    return (v or "").replace("'", "''")
+
+
 def _has_conversation_dedupe(base: str, conversation_id: str, access_token: str) -> bool:
     """
     Optional: prevents spamming on each message in same thread.
@@ -261,7 +269,7 @@ def _has_conversation_dedupe(base: str, conversation_id: str, access_token: str)
     params = {
         "$top": 25,
         "$select": "id,categories,conversationId",
-        "$filter": f"conversationId eq '{conversation_id}'",
+        "$filter": f"conversationId eq '{_escape_odata_string(conversation_id)}'",
     }
     r = _safe_get(url, access_token, params=params, timeout=60)
     if not r.ok:
@@ -567,8 +575,8 @@ def _enrich_quote_from_conversation(
     params = {
         "$top": scan_top,
         "$select": "body,bodyPreview,receivedDateTime,conversationId",
-        # ✅ REMOVED: "$orderby": "receivedDateTime desc",  (causes InefficientFilter in many tenants)
-        "$filter": f"conversationId eq '{conversation_id}'",
+        # REMOVED: "$orderby": "receivedDateTime desc",  (causes InefficientFilter in many tenants)
+        "$filter": f"conversationId eq '{_escape_odata_string(conversation_id)}'",
     }
 
     r = _safe_get(url, access_token, params=params, timeout=60)
@@ -606,11 +614,7 @@ def _notify_internal_missing_project_details(
     to_email = (email_data.get("sender_email") or "").strip()
     orig_subject = (email_data.get("subject") or "RFQ")[:200]
     conversation_id = (email_data.get("conversation_id") or "").strip()
-    # ✅ DEBUG LOGS (TEMP)
-    print("PD_NOTIFY: message_id =", message_id)
-    print("PD_NOTIFY: to_email    =", to_email)
-    print("PD_NOTIFY: conv_id     =", conversation_id)
-    print("PD_NOTIFY: missing     =", missing)
+    logger.debug("PD_NOTIFY: message_id=%s conv_id=%s missing=%s", message_id, conversation_id, missing)
 
     cust_email = (email_data.get("customer_email") or "").strip()
     cust_name = (email_data.get("customer_name") or "").strip()
@@ -626,15 +630,10 @@ def _notify_internal_missing_project_details(
         # ✅ dedupe: conversation-level (if provided) else message-level
     conv_dedupe = _has_conversation_dedupe(base, conversation_id, access_token) if conversation_id else False
     msg_dedupe = _has_dedupe_marker(base, message_id, access_token)
-    print("PD_NOTIFY: conv_dedupe =", conv_dedupe, "msg_dedupe =", msg_dedupe)
-
-    # ✅ TEMP: disable conversation dedupe (most common reason email doesn't go)
-    # if conversation_id and conv_dedupe:
-    #     print("PD_NOTIFY: SKIP because conversation dedupe is True")
-    #     return
+    logger.debug("PD_NOTIFY: conv_dedupe=%s msg_dedupe=%s", conv_dedupe, msg_dedupe)
 
     if msg_dedupe:
-        print("PD_NOTIFY: SKIP because message dedupe is True")
+        logger.debug("PD_NOTIFY: skipping — message already notified")
         return
 
     received_tbl = _received_table_html(quote)
@@ -678,14 +677,12 @@ def _notify_internal_missing_project_details(
     </div>
     """
 
-    # create reply draft, patch, send (✅ no subject change)
-    print("PD_NOTIFY: creating reply draft...")
+    # create reply draft, patch, send (no subject change — keeps thread)
+    logger.info("PD_NOTIFY: sending missing-fields reply to %s", to_email)
     draft_id = _create_reply_draft(base, message_id, access_token)
-    print("PD_NOTIFY: patching draft html...")
     _patch_draft_html(base, draft_id, access_token, to_email=to_email, html_top=html_top)
-    print("PD_NOTIFY: sending draft...")
     _send_draft(base, draft_id, access_token)
-    print("PD_NOTIFY: sent successfully. marking dedupe category...")
+    logger.info("PD_NOTIFY: reply sent, marking dedupe category")
 
     # mark original with category (dedupe)
     _set_dedupe_marker(base, message_id, access_token)

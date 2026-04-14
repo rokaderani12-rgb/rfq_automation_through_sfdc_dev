@@ -1,11 +1,27 @@
 import os
+import warnings
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
 # Core
 FLASK_ENV = os.getenv("FLASK_ENV", "development")
-SECRET_KEY = os.getenv("SECRET_KEY", "rfq-automation-dev")
+_raw_secret = os.getenv("SECRET_KEY", "").strip()
+if not _raw_secret:
+    if FLASK_ENV == "production":
+        raise RuntimeError("SECRET_KEY must be set in production. Add it to your .env file.")
+    warnings.warn(
+        "SECRET_KEY is not set — using an insecure fallback. Set SECRET_KEY in .env before deploying.",
+        stacklevel=2,
+    )
+    _raw_secret = "rfq-dev-INSECURE-DO-NOT-USE-IN-PROD"
+SECRET_KEY = _raw_secret
+
+# API authentication key for /run-once and other protected endpoints
+API_KEY = os.getenv("API_KEY", "").strip()
+if not API_KEY and FLASK_ENV == "production":
+    raise RuntimeError("API_KEY must be set in production. Add it to your .env file.")
+
 BASE_URL = os.getenv("BASE_URL", "http://localhost:5000")
 
 # DB
@@ -81,3 +97,8 @@ SFDC_LINE_LEAD_LOOKUP_FIELD = os.getenv("SFDC_LINE_LEAD_LOOKUP_FIELD", "Lead__c"
 SFDC_LINE_LEAD_LOOKUP_FIELD = _ns_prefix(SFDC_NAMESPACE, SFDC_LINE_LEAD_LOOKUP_FIELD) if SFDC_NAMESPACE else SFDC_LINE_LEAD_LOOKUP_FIELD
 
 ENABLE_SFDC_FILES = os.getenv("ENABLE_SFDC_FILES", "false").lower() in ("1", "true", "yes", "y")
+
+# Shared constants (single source of truth — do NOT hard-code these in individual modules)
+INTERNAL_DOMAIN = os.getenv("INTERNAL_DOMAIN", "millenniumsemi.com").strip().lower()
+LOG_PATH = os.getenv("LOG_PATH", os.path.join("logs", "debug.log"))
+SFDC_DEFAULT_APPLICATION_ID = os.getenv("SFDC_DEFAULT_APPLICATION_ID", "").strip()

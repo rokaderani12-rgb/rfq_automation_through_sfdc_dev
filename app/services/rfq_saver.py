@@ -9,6 +9,7 @@ import json
 from app import db
 from app.models import Quote, QuoteItem
 from zoneinfo import ZoneInfo
+from config import INTERNAL_DOMAIN
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -44,7 +45,6 @@ _EMAIL_IN_TEXT_RE = re.compile(r"(?i)[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}")
 # ✅ IST zone (used for DB + RFQ ID date)
 IST = ZoneInfo("Asia/Kolkata")
 
-INTERNAL_DOMAIN = "millenniumsemi.com"
 def _is_internal_email(email: str) -> bool:
     e = (email or "").strip().lower()
     return bool(e) and e.endswith(f"@{INTERNAL_DOMAIN}")
@@ -73,23 +73,13 @@ def deep_clean(obj):
 
 def _parse_graph_received_datetime(dt_str: str):
     """
-    Graph receivedDateTime is ISO with timezone, often ending with Z.
-    Convert and store as IST timezone-aware datetime.
+    Graph receivedDateTime is ISO 8601 / UTC (often ends with Z).
+    Returns a UTC-aware datetime for storage; the DB session timezone handles display.
     """
     if not dt_str:
         return None
     try:
-        d = datetime.fromisoformat(str(dt_str).replace("Z", "+00:00"))
-        def _parse_graph_received_datetime(dt_str: str):
-            if not dt_str:
-                return None
-            try:
-                # Graph gives UTC already
-                d_utc = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-                return d_utc  # ✅ STORE UTC ONLY
-            except Exception:
-                return None
-
+        return datetime.fromisoformat(str(dt_str).replace("Z", "+00:00"))
     except Exception:
         return None
 
@@ -97,7 +87,7 @@ def _parse_graph_received_datetime(dt_str: str):
 def _gen_custom_rfq_id(seed: str) -> str:
     # ✅ Use IST date for RFQ-YYYYMMDD, but keep the hash seed logic intact
     now_ist = datetime.now(tz=IST)
-    h = hashlib.sha1((seed or str(datetime.utcnow().timestamp())).encode("utf-8")).hexdigest()[:10].upper()
+    h = hashlib.sha1((seed or str(datetime.utcnow().timestamp())).encode("utf-8"), usedforsecurity=False).hexdigest()[:10].upper()
     return f"RFQ-{now_ist.strftime('%Y%m%d')}-{h}"
 
 
@@ -115,24 +105,24 @@ def _norm_qty(v: Any) -> str:
 
 
 def _item_is_meaningful(it: Dict[str, Any]) -> bool:
-    pn = _norm_str(it.get("customer_part_number"))
     mpn = _norm_str(it.get("mpn"))
     desc = _norm_str(it.get("customer_description"))
     make = _norm_str(it.get("customer_make"))
     qty = _norm_qty(it.get("qty_required")) or _norm_qty(it.get("qps"))
 
-    # ✅ NEW: align with parser hard-rule (avoid junk items like "Phone: ...", "04/2028")
+    # Drop junk lines where description looks like noise (phone/email/date)
     if desc and (_PHONE_LIKE_RE.search(desc) or _EMAIL_IN_TEXT_RE.search(desc) or _DATE_LIKE_RE.match(desc)):
-        if not pn and not mpn:
-            return False
+        desc = ""
 
-    # ✅ NEW: prefer requiring a part identifier when possible
-    if not pn and not mpn:
-        # allow only if it looks like a real line with make+qty AND description not noisy
-        if not (make and qty):
-            return False
+    # Case 1: MPN + Make + Qty all present
+    if mpn and make and qty:
+        return True
 
-    return bool(pn or mpn or desc or (make and qty))
+    # Case 2: Description + Qty present
+    if desc and qty:
+        return True
+
+    return False
 
 
 def _stable_line_hash(quote_seed: str, it: Dict[str, Any]) -> str:
@@ -156,7 +146,7 @@ def _stable_line_hash(quote_seed: str, it: Dict[str, Any]) -> str:
             _norm_str(it.get("source_file_name")).lower(),
         ]
     )
-    return hashlib.sha1(s.encode("utf-8")).hexdigest()
+    return hashlib.sha1(s.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
 def _is_blank(v: Any) -> bool:
@@ -320,9 +310,7 @@ def save_rfq_to_db(message_meta: Dict[str, Any], header: Dict[str, Any], items: 
         if _is_blank(current):
             setattr(quote, k, v)
 
-    # ✅ Apply header fields:
-    # - NEW: overwrite allowed for PROJECT_OVERWRITE_FIELDS
-    # - else: fill blanks only (original behavior)
+    # Always overwrite with the latest non-blank value from any email in the chain
     for k, v in (header or {}).items():
         if not hasattr(quote, k):
             continue
@@ -332,14 +320,7 @@ def save_rfq_to_db(message_meta: Dict[str, Any], header: Dict[str, Any], items: 
             continue
         if _is_blank(v):
             continue
-
-        if k in PROJECT_OVERWRITE_FIELDS:
-            setattr(quote, k, v)  # ✅ overwrite only these fields
-            continue
-
-        current = getattr(quote, k, None)
-        if _is_blank(current):
-            setattr(quote, k, v)
+        setattr(quote, k, v)
 
     # Ensure quote.id exists
     db.session.flush()
@@ -374,11 +355,9 @@ def save_rfq_to_db(message_meta: Dict[str, Any], header: Dict[str, Any], items: 
 
         cleaned_items.append(it)
 
-    # ✅ IMPORTANT: replace items only if parsed items exist in THIS email.
+    # ✅ UPDATE-OR-INSERT: follow-up emails update existing lines (matched by part number)
+    # and append genuinely new parts below. Nameless lines fall back to hash dedup.
     if cleaned_items:
-        QuoteItem.query.filter_by(quote_id=quote.id).delete(synchronize_session=False)
-        db.session.flush()
-
         quote_seed = (
             quote.custom_rfq_id
             or quote.conversation_id
@@ -387,17 +366,115 @@ def save_rfq_to_db(message_meta: Dict[str, Any], header: Dict[str, Any], items: 
             or str(quote.id)
         )
 
-        for i, it in enumerate(cleaned_items, start=1):
+        # Build lookup: normalised part key -> existing QuoteItem row
+        existing_by_part: Dict[str, Any] = {}
+        existing_hashes: set = set()
+        for row in QuoteItem.query.filter_by(quote_id=quote.id).all():
+            pkey = (_norm_str(row.customer_part_number) or _norm_str(row.mpn)).lower()
+            if pkey:
+                existing_by_part[pkey] = row
+            if row.line_hash:
+                existing_hashes.add(row.line_hash)
+
+        # ── Temporarily offset ALL existing line_nos to free up 1..N for BOM positions ──
+        # This avoids UniqueConstraint conflicts when reassigning line_nos to BOM order.
+        for row in existing_by_part.values():
+            row.line_no = row.line_no + 100000
+        db.session.flush()
+
+        seen_parts: set = set()   # dedup within this batch
+        # Track which existing rows were NOT touched (items absent from current BOM)
+        updated_existing_keys: set = set()
+
+        for bom_pos, it in enumerate(cleaned_items, start=1):
+            h = _stable_line_hash(quote_seed, it)
+            pkey = (_norm_str(it.get("customer_part_number")) or _norm_str(it.get("mpn"))).lower()
+            existing_qi = existing_by_part.get(pkey) if pkey else None
+
+            if existing_qi:
+                # Update line_no to exact BOM position so SFDC order matches BOM
+                existing_qi.line_no = bom_pos
+                for field, val in [
+                    ("customer_description", _norm_str(it.get("customer_description")) or None),
+                    ("customer_make",        _norm_str(it.get("customer_make")) or None),
+                    ("ms_suggested_part",    _norm_str(it.get("ms_suggested_part")) or None),
+                    ("ms_suggested_make",    _norm_str(it.get("ms_suggested_make")) or None),
+                    ("qty_required",         _norm_str(it.get("qty_required")) or None),
+                    ("qps",                  _norm_str(it.get("qps")) or None),
+                    ("urgency",              _norm_str(it.get("urgency")) or None),
+                    ("comments",             _norm_str(it.get("comments")) or None),
+                    ("mpn",                  _norm_str(it.get("mpn")) or None),
+                    ("target_price",         _norm_str(it.get("target_price")) or None),
+                    ("attachment_names",     _norm_str(it.get("attachment_names")) or None),
+                ]:
+                    if val is not None:
+                        setattr(existing_qi, field, val)
+                if hasattr(existing_qi, "source_file_name"):
+                    sfn = _norm_str(it.get("source_file_name")) or None
+                    if sfn:
+                        setattr(existing_qi, "source_file_name", sfn)
+                if hasattr(existing_qi, "line_hash"):
+                    try:
+                        setattr(existing_qi, "line_hash", h)
+                    except Exception:
+                        pass
+                seen_parts.add(pkey)
+                updated_existing_keys.add(pkey)
+                continue
+
+            # New part (or nameless line) — check hash/part dedup before inserting
+            if h in existing_hashes:
+                continue
+            if pkey and pkey in seen_parts:
+                continue
+
+            existing_hashes.add(h)
+            if pkey:
+                seen_parts.add(pkey)
+
+        # Restore line_nos for existing items NOT present in current BOM
+        # (items from prior emails), placing them after BOM items
+        bom_count = len(cleaned_items)
+        tail_pos = bom_count
+        for pkey, row in existing_by_part.items():
+            if pkey not in updated_existing_keys and row.line_no > 100000:
+                tail_pos += 1
+                row.line_no = tail_pos
+
+        db.session.flush()
+
+        # Re-derive new_line_no for inserting brand-new items
+        max_line_no: int = (
+            db.session.query(db.func.max(QuoteItem.line_no))
+            .filter(QuoteItem.quote_id == quote.id)
+            .scalar()
+        ) or 0
+        new_line_no = max_line_no
+
+        # Second pass: insert truly new items with BOM positions
+        seen_parts_insert: set = set()
+        for bom_pos, it in enumerate(cleaned_items, start=1):
+            pkey = (_norm_str(it.get("customer_part_number")) or _norm_str(it.get("mpn"))).lower()
+            if pkey and pkey in existing_by_part:
+                continue   # already handled above
+            h = _stable_line_hash(quote_seed, it)
+            if h in existing_hashes:
+                continue
+            if pkey and pkey in seen_parts_insert:
+                continue
+            existing_hashes.add(h)
+            if pkey:
+                seen_parts_insert.add(pkey)
+            new_line_no = bom_pos  # use BOM position directly
+
             qi = QuoteItem(
                 quote=quote,
-                line_no=i,
+                line_no=new_line_no,
                 customer_part_number=_norm_str(it.get("customer_part_number")) or None,
                 customer_description=_norm_str(it.get("customer_description")) or None,
                 customer_make=_norm_str(it.get("customer_make")) or None,
-
                 ms_suggested_part=_norm_str(it.get("ms_suggested_part")) or None,
                 ms_suggested_make=_norm_str(it.get("ms_suggested_make")) or None,
-
                 qty_required=_norm_str(it.get("qty_required")) or None,
                 qps=_norm_str(it.get("qps")) or None,
                 urgency=_norm_str(it.get("urgency")) or None,
@@ -407,20 +484,20 @@ def save_rfq_to_db(message_meta: Dict[str, Any], header: Dict[str, Any], items: 
                 attachment_names=_norm_str(it.get("attachment_names")) or None,
             )
 
-            # Optional: store explicit source_file_name if your QuoteItem model has it
             if hasattr(qi, "source_file_name"):
                 try:
                     setattr(qi, "source_file_name", _norm_str(it.get("source_file_name")) or None)
                 except Exception:
                     pass
-
             if hasattr(qi, "line_hash"):
                 try:
-                    setattr(qi, "line_hash", _stable_line_hash(quote_seed, it))
+                    setattr(qi, "line_hash", h)
                 except Exception:
                     pass
 
             db.session.add(qi)
+            if pkey:
+                existing_by_part[pkey] = qi
 
     db.session.commit()
     return quote

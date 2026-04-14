@@ -113,21 +113,17 @@ def _request_with_retry(
 
 def graph_post(url: str, token: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     """
-    POST to Microsoft Graph (JSON).
+    POST to Microsoft Graph (JSON) with retry on transient errors.
     Returns JSON if present, else {}.
     """
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
-    r = requests.post(url, headers=headers, json=payload, timeout=30)
+    resp = _request_with_retry("POST", url, token, json_body=payload, timeout=30)
 
     # Graph sendMail often returns 202 with empty body
-    if r.status_code not in (200, 201, 202):
-        raise Exception(f"Graph POST failed {r.status_code}: {r.text}")
+    if resp.status_code not in (200, 201, 202):
+        raise RuntimeError(f"Graph POST failed {resp.status_code}: {_extract_graph_error(resp)}")
 
     try:
-        return r.json() if r.text else {}
+        return resp.json() if resp.text else {}
     except Exception:
         return {}
 

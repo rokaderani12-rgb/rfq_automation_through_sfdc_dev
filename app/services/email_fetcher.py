@@ -14,6 +14,7 @@ from config import (
     MAIL_FETCH_TOP,
     MAIL_SUBJECT_FILTER,
     ENABLE_SFDC,
+    INTERNAL_DOMAIN,
 )
 
 from app.services.rfq_parser import parse_rfq, is_auto_reply
@@ -25,7 +26,6 @@ from app.services.attachment_handler import fetch_attachments
 logger = logging.getLogger(__name__)
 
 GRAPH_ROOT = "https://graph.microsoft.com/v1.0"
-INTERNAL_DOMAIN = "millenniumsemi.com"
 
 def _is_external_email(email: str) -> bool:
     e = (email or "").strip().lower()
@@ -313,6 +313,11 @@ def _extract_recipients_emails(m: Dict[str, Any]) -> List[str]:
     return uniq
 
 
+def _escape_odata_string(v: str) -> str:
+    """Escape single quotes in OData string literals (double them per OData spec)."""
+    return (v or "").replace("'", "''")
+
+
 def _find_primary_external_sender_from_conversation(token: str, conversation_id: str) -> str:
     """
     Returns the FIRST external sender email in the conversation thread (oldest-first).
@@ -332,7 +337,7 @@ def _find_primary_external_sender_from_conversation(token: str, conversation_id:
     params = {
         "$top": 50,
         "$select": "id,from,toRecipients,ccRecipients,receivedDateTime,conversationId",
-        "$filter": f"conversationId eq '{conversation_id}'",
+        "$filter": f"conversationId eq '{_escape_odata_string(conversation_id)}'",
     }
 
     data = graph_get(url, token, params=params)
@@ -505,7 +510,7 @@ def fetch_and_process_rfq_emails() -> Dict[str, Any]:
                 access_token=token,
             )
 
-            print("DEBUG currency after gate:", header.get("currency"))
+            logger.debug("currency after gate: %s", header.get("currency"))
 
             # 3) Save to DB (conversation-aware upsert in rfq_saver.py)
             quote = save_rfq_to_db(m, header, items)
